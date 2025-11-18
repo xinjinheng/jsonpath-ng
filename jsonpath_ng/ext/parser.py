@@ -87,6 +87,12 @@ class ExtendedJsonPathParser(parser.JsonPathParser):
                     | '-'
                     | '*'
                     | '/'
+                    | '=='
+                    | '!='
+                    | '<'
+                    | '<='
+                    | '>'
+                    | '>='
         """
         p[0] = p[1]
 
@@ -106,6 +112,12 @@ class ExtendedJsonPathParser(parser.JsonPathParser):
             p[0] = _string.Sub(p[1])
         elif p[1].startswith("str("):
             p[0] = _string.Str(p[1])
+        elif p[1].startswith("int("):
+            p[0] = _string.Int(p[1])
+        elif p[1].startswith("float("):
+            p[0] = _string.Float(p[1])
+        elif p[1].startswith("bool("):
+            p[0] = _string.Bool(p[1])
         else:
             super(ExtendedJsonPathParser, self).p_jsonpath_named_operator(p)
 
