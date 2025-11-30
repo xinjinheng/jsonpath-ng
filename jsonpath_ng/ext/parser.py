@@ -174,5 +174,21 @@ class ExtendedJsonPathParser(parser.JsonPathParser):
 # XXX This is here for backward compatibility
 ExtentedJsonPathParser = ExtendedJsonPathParser
 
-def parse(path, debug=False):
-    return ExtendedJsonPathParser(debug=debug).parse(path)
+from jsonpath_ng.cache import get_cache
+
+
+def parse(path, debug=False, use_cache=True):
+    if use_cache:
+        cache = get_cache()
+        config = {"extended": True, "debug": debug}  # Extended parser with debug flag
+        parsed = cache.get(path, config)
+        if parsed:
+            return parsed
+        
+    # If not in cache or cache disabled, parse normally
+    parsed = ExtendedJsonPathParser(debug=debug).parse(path)
+    
+    if use_cache:
+        cache.put(path, parsed, config)
+        
+    return parsed

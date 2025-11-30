@@ -7,12 +7,25 @@ import ply.yacc
 from jsonpath_ng.exceptions import JsonPathParserError
 from jsonpath_ng.jsonpath import *
 from jsonpath_ng.lexer import JsonPathLexer
+from jsonpath_ng.cache import get_cache
 
 logger = logging.getLogger(__name__)
 
-
-def parse(string):
-    return JsonPathParser().parse(string)
+def parse(string, use_cache=True):
+    if use_cache:
+        cache = get_cache()
+        config = {"extended": False}  # Standard parser, not extended
+        parsed = cache.get(string, config)
+        if parsed:
+            return parsed
+        
+    # If not in cache or cache disabled, parse normally
+    parsed = JsonPathParser().parse(string)
+    
+    if use_cache:
+        cache.put(string, parsed, config)
+        
+    return parsed
 
 
 class JsonPathParser:
