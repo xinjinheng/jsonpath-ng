@@ -3,6 +3,7 @@ from typing import List, Optional
 import logging
 from itertools import *  # noqa
 from jsonpath_ng.lexer import JsonPathLexer
+from jsonpath_ng.exceptions import NullPointerException
 
 # Get logger name
 logger = logging.getLogger(__name__)
@@ -28,21 +29,121 @@ class JSONPath:
         They keep track of the path followed to the current location, so if the calling code
         has some opinion about that, it can be passed in here as a starting point.
         """
+        from jsonpath_ng.utils import get_data_snippet, desensitize_data
+        from jsonpath_ng.exceptions import (
+            NullPointerException,
+            TypeMismatchError,
+            IndexOutOfBoundsError,
+            KeyNotFoundError,
+            JsonPathRuntimeError,
+            InvalidOperationError
+        )
+        
+        try:
+            return self._find(data)
+        except Exception as e:
+            if isinstance(e, JsonPathRuntimeError):
+                raise
+            
+            # Convert common exceptions to JSONPathRuntimeError
+            if isinstance(e, (AttributeError, TypeError)) and ('NoneType' in str(e) or 'null' in str(e).lower()):
+                raise NullPointerException(
+                    message=str(e),
+                    jsonpath=str(self),
+                    data_snippet=get_data_snippet(desensitize_data(data))
+                ) from e
+            elif isinstance(e, IndexError):
+                raise IndexOutOfBoundsError(
+                    index=0,  # Index information might be lost in generic error
+                    size=0,
+                    jsonpath=str(self),
+                    data_snippet=get_data_snippet(desensitize_data(data))
+                ) from e
+            elif isinstance(e, KeyError):
+                raise KeyNotFoundError(
+                    key=str(e).strip("'\""),
+                    jsonpath=str(self),
+                    data_snippet=get_data_snippet(desensitize_data(data))
+                ) from e
+            elif isinstance(e, TypeError):
+                raise TypeMismatchError(
+                    expected_type="unknown",
+                    actual_type=type(data).__name__,
+                    jsonpath=str(self),
+                    data_snippet=get_data_snippet(desensitize_data(data))
+                ) from e
+            else:
+                raise InvalidOperationError(
+                    operation=str(self),
+                    jsonpath=str(self),
+                    data_snippet=get_data_snippet(desensitize_data(data))
+                ) from e
+
+    def _find(self, data) -> List[DatumInContext]:
+        """Internal find method to be implemented by subclasses."""
         raise NotImplementedError()
 
     def find_or_create(self, data):
-        return self.find(data)
+        from jsonpath_ng.utils import get_data_snippet, desensitize_data
+        from jsonpath_ng.exceptions import JsonPathRuntimeError, UpdateError
+        
+        try:
+            return self._find_or_create(data)
+        except Exception as e:
+            if isinstance(e, JsonPathRuntimeError):
+                raise
+            raise UpdateError(
+                path=str(self),
+                reason=str(e),
+                jsonpath=str(self),
+                data_snippet=get_data_snippet(desensitize_data(data))
+            ) from e
+
+    def _find_or_create(self, data):
+        return self._find(data)
 
     def update(self, data, val):
         """
         Returns `data` with the specified path replaced by `val`. Only updates
         if the specified path exists.
         """
+        from jsonpath_ng.utils import get_data_snippet, desensitize_data
+        from jsonpath_ng.exceptions import JsonPathRuntimeError, UpdateError
+        
+        try:
+            return self._update(data, val)
+        except Exception as e:
+            if isinstance(e, JsonPathRuntimeError):
+                raise
+            raise UpdateError(
+                path=str(self),
+                reason=str(e),
+                jsonpath=str(self),
+                data_snippet=get_data_snippet(desensitize_data(data))
+            ) from e
 
+    def _update(self, data, val):
+        """Internal update method to be implemented by subclasses."""
         raise NotImplementedError()
 
     def update_or_create(self, data, val):
-        return self.update(data, val)
+        from jsonpath_ng.utils import get_data_snippet, desensitize_data
+        from jsonpath_ng.exceptions import JsonPathRuntimeError, UpdateError
+        
+        try:
+            return self._update_or_create(data, val)
+        except Exception as e:
+            if isinstance(e, JsonPathRuntimeError):
+                raise
+            raise UpdateError(
+                path=str(self),
+                reason=str(e),
+                jsonpath=str(self),
+                data_snippet=get_data_snippet(desensitize_data(data))
+            ) from e
+
+    def _update_or_create(self, data, val):
+        return self._update(data, val)
 
     def filter(self, fn, data):
         """
@@ -54,7 +155,23 @@ class JSONPath:
                 and returns bool.
             data (dict|list|tuple): JSON object to filter.
         """
+        from jsonpath_ng.utils import get_data_snippet, desensitize_data
+        from jsonpath_ng.exceptions import JsonPathRuntimeError, FilterExpressionError
+        
+        try:
+            return self._filter(fn, data)
+        except Exception as e:
+            if isinstance(e, JsonPathRuntimeError):
+                raise
+            raise FilterExpressionError(
+                expression=str(self),
+                reason=str(e),
+                jsonpath=str(self),
+                data_snippet=get_data_snippet(desensitize_data(data))
+            ) from e
 
+    def _filter(self, fn, data):
+        """Internal filter method to be implemented by subclasses."""
         raise NotImplementedError()
 
     def child(self, child):
@@ -205,19 +322,19 @@ class Root(JSONPath):
     The root is the topmost datum without any context attached.
     """
 
-    def find(self, data) -> List[DatumInContext]:
+    def _find(self, data) -> List[DatumInContext]:
         if not isinstance(data, DatumInContext):
             return [DatumInContext(data, path=Root(), context=None)]
         else:
             if data.context is None:
                 return [DatumInContext(data.value, context=None, path=Root())]
             else:
-                return Root().find(data.context)
+                return Root()._find(data.context)
 
-    def update(self, data, val):
+    def _update(self, data, val):
         return val
 
-    def filter(self, fn, data):
+    def _filter(self, fn, data):
         return data if fn(data) else None
 
     def __str__(self):
@@ -238,13 +355,13 @@ class This(JSONPath):
     The JSONPath referring to the current datum. Concrete syntax is '@'.
     """
 
-    def find(self, datum):
+    def _find(self, datum):
         return [DatumInContext.wrap(datum)]
 
-    def update(self, data, val):
+    def _update(self, data, val):
         return val
 
-    def filter(self, fn, data):
+    def _filter(self, fn, data):
         return data if fn(data) else None
 
     def __str__(self):
@@ -270,42 +387,42 @@ class Child(JSONPath):
         self.left = left
         self.right = right
 
-    def find(self, datum):
+    def _find(self, datum):
         """
         Extra special case: auto ids do not have children,
         so cut it off right now rather than auto id the auto id
         """
 
         return [submatch
-                for subdata in self.left.find(datum)
+                for subdata in self.left._find(datum)
                 if not isinstance(subdata, AutoIdForDatum)
-                for submatch in self.right.find(subdata)]
+                for submatch in self.right._find(subdata)]
 
-    def update(self, data, val):
-        for datum in self.left.find(data):
-            self.right.update(datum.value, val)
+    def _update(self, data, val):
+        for datum in self.left._find(data):
+            self.right._update(datum.value, val)
         return data
 
-    def find_or_create(self, datum):
+    def _find_or_create(self, datum):
         datum = DatumInContext.wrap(datum)
         submatches = []
-        for subdata in self.left.find_or_create(datum):
+        for subdata in self.left._find_or_create(datum):
             if isinstance(subdata, AutoIdForDatum):
                 # Extra special case: auto ids do not have children,
                 # so cut it off right now rather than auto id the auto id
                 continue
-            for submatch in self.right.find_or_create(subdata):
+            for submatch in self.right._find_or_create(subdata):
                 submatches.append(submatch)
         return submatches
 
-    def update_or_create(self, data, val):
-        for datum in self.left.find_or_create(data):
-            self.right.update_or_create(datum.value, val)
+    def _update_or_create(self, data, val):
+        for datum in self.left._find_or_create(data):
+            self.right._update_or_create(datum.value, val)
         return _clean_list_keys(data)
 
-    def filter(self, fn, data):
-        for datum in self.left.find(data):
-            self.right.filter(fn, datum.value)
+    def _filter(self, fn, data):
+        for datum in self.left._find(data):
+            self.right._filter(fn, datum.value)
         return data
 
     def __eq__(self, other):
@@ -313,6 +430,120 @@ class Child(JSONPath):
 
     def __str__(self):
         return '%s.%s' % (self.left, self.right)
+
+    def __repr__(self):
+        return '%s(%r, %r)' % (self.__class__.__name__, self.left, self.right)
+
+
+class SafeChild(JSONPath):
+    """
+    JSONPath that first matches the left, then the right, but safely handles null values.
+    Concrete syntax is <left> '?.' <right>
+    """
+
+    def __init__(self, left, right):
+        self.left = left
+        self.right = right
+
+    def _find(self, datum):
+        """
+        Extra special case: auto ids do not have children,
+        so cut it off right now rather than auto id the auto id
+        """
+
+        return [submatch
+                for subdata in self.left._find(datum)
+                if not isinstance(subdata, AutoIdForDatum) and subdata.value is not None
+                for submatch in self.right._find(subdata)]
+
+    def _update(self, data, val):
+        for datum in self.left._find(data):
+            if datum.value is not None:
+                self.right._update(datum.value, val)
+        return data
+
+    def _find_or_create(self, datum):
+        datum = DatumInContext.wrap(datum)
+        submatches = []
+        for subdata in self.left._find_or_create(datum):
+            if isinstance(subdata, AutoIdForDatum):
+                # Extra special case: auto ids do not have children,
+                # so cut it off right now rather than auto id the auto id
+                continue
+            if subdata.value is not None:
+                for submatch in self.right._find_or_create(subdata):
+                    submatches.append(submatch)
+        return submatches
+
+    def _update_or_create(self, data, val):
+        for datum in self.left._find_or_create(data):
+            if datum.value is not None:
+                self.right._update_or_create(datum.value, val)
+        return _clean_list_keys(data)
+
+    def _filter(self, fn, data):
+        for datum in self.left._find(data):
+            if datum.value is not None:
+                self.right._filter(fn, datum.value)
+        return data
+
+    def _find(self, datum):
+        """
+        Safe find operation that handles null values gracefully.
+        """
+        return [submatch
+                for subdata in self.left._find(datum)
+                if not isinstance(subdata, AutoIdForDatum) and subdata.value is not None
+                for submatch in self.right._find(subdata)]
+
+    def _update(self, data, val):
+        """
+        Safe update operation that handles null values gracefully.
+        """
+        for datum in self.left._find(data):
+            if datum.value is not None:
+                self.right._update(datum.value, val)
+        return data
+
+    def _find_or_create(self, datum):
+        """
+        Safe find_or_create operation that handles null values gracefully.
+        """
+        datum = DatumInContext.wrap(datum)
+        submatches = []
+        for subdata in self.left._find_or_create(datum):
+            if isinstance(subdata, AutoIdForDatum):
+                # Extra special case: auto ids do not have children,
+                # so cut it off right now rather than auto id the auto id
+                continue
+            if subdata.value is not None:
+                for submatch in self.right._find_or_create(subdata):
+                    submatches.append(submatch)
+        return submatches
+
+    def _update_or_create(self, data, val):
+        """
+        Safe update_or_create operation that handles null values gracefully.
+        """
+        for datum in self.left._find_or_create(data):
+            if datum.value is not None:
+                self.right._update_or_create(datum.value, val)
+        return _clean_list_keys(data)
+
+    def _filter(self, fn, data):
+        """
+        Safe filter operation that handles null values gracefully.
+        """
+        for datum in self.left._find(data):
+            if datum.value is not None:
+                self.right._filter(fn, datum.value)
+        return data
+
+    def __eq__(self, other):
+        return isinstance(other, SafeChild) and self.left == other.left and self.right == other.right
+
+    def __str__(self):
+        return '%s?.%s' % (self.left, self.right)
 
     def __repr__(self):
         return '%s(%r, %r)' % (self.__class__.__name__, self.left, self.right)
@@ -328,7 +559,7 @@ class Parent(JSONPath):
     Available via named operator `parent`.
     """
 
-    def find(self, datum):
+    def _find(self, datum):
         datum = DatumInContext.wrap(datum)
         return [datum.context]
 
@@ -359,17 +590,17 @@ class Where(JSONPath):
         self.left = left
         self.right = right
 
-    def find(self, data):
-        return [subdata for subdata in self.left.find(data) if self.right.find(subdata)]
+    def _find(self, data):
+        return [subdata for subdata in self.left._find(data) if self.right._find(subdata)]
 
-    def update(self, data, val):
-        for datum in self.find(data):
-            datum.path.update(data, val)
+    def _update(self, data, val):
+        for datum in self._find(data):
+            datum.path._update(data, val)
         return data
 
-    def filter(self, fn, data):
-        for datum in self.find(data):
-            datum.path.filter(fn, datum.value)
+    def _filter(self, fn, data):
+        for datum in self._find(data):
+            datum.path._filter(fn, datum.value)
         return data
 
     def __str__(self):
@@ -395,9 +626,9 @@ class WhereNot(Where):
     1
 
     """
-    def find(self, data):
-        return [subdata for subdata in self.left.find(data)
-                if not self.right.find(subdata)]
+    def _find(self, data):
+        return [subdata for subdata in self.left._find(data)
+                if not self.right._find(subdata)]
 
     def __str__(self):
         return '%s wherenot %s' % (self.left, self.right)
@@ -421,7 +652,7 @@ class Descendants(JSONPath):
         self.left = left
         self.right = right
 
-    def find(self, datum):
+    def _find(self, datum):
         # <left> .. <right> ==> <left> . (<right> | *..<right> | [*]..<right>)
         #
         # With with a wonky caveat that since Slice() has funky coercions
@@ -429,12 +660,12 @@ class Descendants(JSONPath):
         # infinite loop. So right here we implement the coercion-free version.
 
         # Get all left matches into a list
-        left_matches = self.left.find(datum)
+        left_matches = self.left._find(datum)
         if not isinstance(left_matches, list):
             left_matches = [left_matches]
 
         def match_recursively(datum):
-            right_matches = self.right.find(datum)
+            right_matches = self.right._find(datum)
 
             # Manually do the * or [*] to avoid coercion and recurse just the right-hand pattern
             if isinstance(datum.value, list):
@@ -460,9 +691,9 @@ class Descendants(JSONPath):
     def is_singular(self):
         return False
 
-    def update(self, data, val):
+    def _update(self, data, val):
         # Get all left matches into a list
-        left_matches = self.left.find(data)
+        left_matches = self.left._find(data)
         if not isinstance(left_matches, list):
             left_matches = [left_matches]
 
@@ -471,7 +702,7 @@ class Descendants(JSONPath):
             if not (isinstance(data, list) or isinstance(data, dict)):
                 return
 
-            self.right.update(data, val)
+            self.right._update(data, val)
 
             # Manually do the * or [*] to avoid coercion and recurse just the right-hand pattern
             if isinstance(data, list):
@@ -487,9 +718,9 @@ class Descendants(JSONPath):
 
         return data
 
-    def filter(self, fn, data):
+    def _filter(self, fn, data):
         # Get all left matches into a list
-        left_matches = self.left.find(data)
+        left_matches = self.left._find(data)
         if not isinstance(left_matches, list):
             left_matches = [left_matches]
 
@@ -498,7 +729,7 @@ class Descendants(JSONPath):
             if not (isinstance(data, list) or isinstance(data, dict)):
                 return
 
-            self.right.filter(fn, data)
+            self.right._filter(fn, data)
 
             # Manually do the * or [*] to avoid coercion and recurse just the right-hand pattern
             if isinstance(data, list):
@@ -544,8 +775,8 @@ class Union(JSONPath):
     def is_singular(self):
         return False
 
-    def find(self, data):
-        return self.left.find(data) + self.right.find(data)
+    def _find(self, data):
+        return self.left._find(data) + self.right._find(data)
 
     def __eq__(self, other):
         return isinstance(other, Union) and self.left == other.left and self.right == other.right
@@ -571,7 +802,7 @@ class Intersect(JSONPath):
     def is_singular(self):
         return False
 
-    def find(self, data):
+    def _find(self, data):
         raise NotImplementedError()
 
     def __eq__(self, other):
@@ -618,10 +849,10 @@ class Fields(JSONPath):
             except AttributeError:
                 return ()
 
-    def find(self, datum):
+    def _find(self, datum):
         return self._find_base(datum, create=False)
 
-    def find_or_create(self, datum):
+    def _find_or_create(self, datum):
         return self._find_base(datum, create=True)
 
     def _find_base(self, datum, create):
@@ -630,10 +861,10 @@ class Fields(JSONPath):
                       for field in self.reified_fields(datum)]
         return [fd for fd in field_data if fd is not None]
 
-    def update(self, data, val):
+    def _update(self, data, val):
         return self._update_base(data, val, create=False)
 
-    def update_or_create(self, data, val):
+    def _update_or_create(self, data, val):
         return self._update_base(data, val, create=True)
 
     def _update_base(self, data, val, create):
@@ -648,7 +879,7 @@ class Fields(JSONPath):
                         data[field] = val
         return data
 
-    def filter(self, fn, data):
+    def _filter(self, fn, data):
         if data is not None and isinstance(data, dict):
             for field in self.reified_fields(DatumInContext.wrap(data)):
                 if field in data:
@@ -688,10 +919,10 @@ class Index(JSONPath):
     def __init__(self, *indices):
         self.indices = indices
 
-    def find(self, datum):
+    def _find(self, datum):
         return self._find_base(datum, create=False)
 
-    def find_or_create(self, datum):
+    def _find_or_create(self, datum):
         return self._find_base(datum, create=True)
 
     def _find_base(self, datum, create):
@@ -707,10 +938,10 @@ class Index(JSONPath):
                 rv += [DatumInContext(datum.value[index], path=Index(index), context=datum)]
         return rv
 
-    def update(self, data, val):
+    def _update(self, data, val):
         return self._update_base(data, val, create=False)
 
-    def update_or_create(self, data, val):
+    def _update_or_create(self, data, val):
         return self._update_base(data, val, create=True)
 
     def _update_base(self, data, val, create):
@@ -734,7 +965,7 @@ class Index(JSONPath):
                         raise e
         return data
 
-    def filter(self, fn, data):
+    def _filter(self, fn, data):
         for index in self.indices:
             if fn(data[index]):
                 data.pop(index)  # relies on mutation :(
@@ -788,7 +1019,7 @@ class Slice(JSONPath):
         self.end = end
         self.step = step
 
-    def find(self, datum):
+    def _find(self, datum):
         datum = DatumInContext.wrap(datum)
 
         # Used for catching null value instead of empty list in path
@@ -797,7 +1028,7 @@ class Slice(JSONPath):
         # Here's the hack. If it is a dictionary or some kind of constant,
         # put it in a single-element list
         if (isinstance(datum.value, dict) or isinstance(datum.value, (int, float, str, bool))):
-            return self.find(DatumInContext([datum.value], path=datum.path, context=datum.context))
+            return self._find(DatumInContext([datum.value], path=datum.path, context=datum.context))
 
         # Some iterators do not support slicing but we can still
         # at least work for '*'
@@ -806,16 +1037,16 @@ class Slice(JSONPath):
         else:
             return [DatumInContext(datum.value[i], path=Index(i), context=datum) for i in range(0, len(datum.value))[self.start:self.end:self.step]]
 
-    def update(self, data, val):
-        for datum in self.find(data):
-            datum.path.update(data, val)
+    def _update(self, data, val):
+        for datum in self._find(data):
+            datum.path._update(data, val)
         return data
 
-    def filter(self, fn, data):
+    def _filter(self, fn, data):
         while True:
             length = len(data)
-            for datum in self.find(data):
-                data = datum.path.filter(fn, data)
+            for datum in self._find(data):
+                data = datum.path._filter(fn, data)
                 if len(data) < length:
                     break
 
