@@ -66,6 +66,7 @@ class JsonPathParser:
         ('left', ','),
         ('left', 'DOUBLEDOT'),
         ('left', '.'),
+        ('left', 'SAFE_NAVIGATION'),
         ('left', '|'),
         ('left', '&'),
         ('left', 'WHERE'),
@@ -81,6 +82,7 @@ class JsonPathParser:
     def p_jsonpath_binop(self, p):
         """jsonpath : jsonpath '.' jsonpath
                     | jsonpath DOUBLEDOT jsonpath
+                    | jsonpath SAFE_NAVIGATION jsonpath
                     | jsonpath WHERE jsonpath
                     | jsonpath WHERENOT jsonpath
                     | jsonpath '|' jsonpath
@@ -91,6 +93,8 @@ class JsonPathParser:
             p[0] = Child(p[1], p[3])
         elif op == '..':
             p[0] = Descendants(p[1], p[3])
+        elif op == '?.':
+            p[0] = SafeChild(p[1], p[3])
         elif op == 'where':
             p[0] = Where(p[1], p[3])
         elif op == 'wherenot':
