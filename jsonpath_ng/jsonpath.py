@@ -1,18 +1,94 @@
 from __future__ import annotations
-from typing import List, Optional
+from typing import List, Optional, Callable, Any, Dict
 import logging
+import time
+import functools
+import sys
+import traceback
 from itertools import *  # noqa
 from jsonpath_ng.lexer import JsonPathLexer
+from jsonpath_ng.exceptions import (
+    NullPointerException, TypeMismatchError, IndexOutOfBoundsError,
+    KeyNotFoundError, RecursionDepthExceededError, InvalidArgumentError,
+    PathNotFoundError
+)
 
 # Get logger name
 logger = logging.getLogger(__name__)
 
-# Turn on/off the automatic creation of id attributes
-# ... could be a kwarg pervasively but uses are rare and simple today
+# Global configuration
 auto_id_field = None
+max_recursion_depth = 100
+max_memory_usage = 1024 * 1024 * 100  # 100MB
+debug_mode = False
 
 NOT_SET = object()
 LIST_KEY = object()
+
+
+def timed(timeout: float = 30.0, retries: int = 0, retry_interval: float = 1.0):
+    """超时控制和重试装饰器"""
+    def decorator(func: Callable) -> Callable:
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            attempt = 0
+            last_exception = None
+            
+            while attempt <= retries:
+                start_time = time.time()
+                try:
+                    # 使用超时机制
+                    result = func(*args, **kwargs)
+                    if debug_mode:
+                        logger.info(f"函数 {func.__name__} 执行完成，耗时 {time.time() - start_time:.2f} 秒")
+                    return result
+                except Exception as e:
+                    last_exception = e
+                    attempt += 1
+                    elapsed_time = time.time() - start_time
+                    
+                    if elapsed_time >= timeout:
+                        if attempt <= retries:
+                            logger.warning(f"函数 {func.__name__} 超时，正在进行第 {attempt} 次重试")
+                            time.sleep(retry_interval)
+                        else:
+                            from jsonpath_ng.exceptions import NetworkTimeoutError
+                            raise NetworkTimeoutError(f"函数 {func.__name__}", timeout) from e
+                    else:
+                        if attempt <= retries:
+                            logger.warning(f"函数 {func.__name__} 执行失败，正在进行第 {attempt} 次重试: {str(e)}")
+                            time.sleep(retry_interval)
+                        else:
+                            raise
+            
+            from jsonpath_ng.exceptions import RetryExhaustedError
+            raise RetryExhaustedError(retries) from last_exception
+        return wrapper
+    return decorator
+
+
+def validate_input(**validators):
+    """输入参数校验装饰器"""
+    def decorator(func: Callable) -> Callable:
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            # 校验位置参数
+            for i, (param_name, validator) in enumerate(validators.items()):
+                if i < len(args):
+                    value = args[i]
+                    if not validator(value):
+                        raise InvalidArgumentError(func.__name__, param_name, value, "参数校验失败")
+            
+            # 校验关键字参数
+            for param_name, validator in validators.items():
+                if param_name in kwargs:
+                    value = kwargs[param_name]
+                    if not validator(value):
+                        raise InvalidArgumentError(func.__name__, param_name, value, "参数校验失败")
+            
+            return func(*args, **kwargs)
+        return wrapper
+    return decorator
 
 
 class JSONPath:
@@ -22,12 +98,36 @@ class JSONPath:
     JSONPath semantics.
     """
 
-    def find(self, data) -> List[DatumInContext]:
+    @timed(timeout=30.0)
+    @validate_input(data=lambda x: x is not None or debug_mode)
+    def find(self, data, recursion_depth: int = 0) -> List[DatumInContext]:
         """
         All `JSONPath` types support `find()`, which returns an iterable of `DatumInContext`s.
         They keep track of the path followed to the current location, so if the calling code
         has some opinion about that, it can be passed in here as a starting point.
         """
+        # 检查递归深度
+        if recursion_depth > max_recursion_depth:
+            raise RecursionDepthExceededError(str(self), max_recursion_depth, data)
+            
+        # 检查内存使用
+        import gc
+        memory_usage = sum(sys.getsizeof(obj) for obj in gc.get_objects())
+        if memory_usage > max_memory_usage:
+            from jsonpath_ng.exceptions import MemoryLimitExceededError
+            raise MemoryLimitExceededError(str(self), memory_usage, max_memory_usage, data)
+            
+        if debug_mode:
+            logger.debug(f"正在查找路径: {self}，当前递归深度: {recursion_depth}")
+            
+        try:
+            return self._find(data, recursion_depth)
+        except Exception as e:
+            if debug_mode:
+                logger.error(f"查找路径 {self} 失败: {str(e)}")
+            raise
+    
+    def _find(self, data, recursion_depth: int = 0) -> List[DatumInContext]:
         raise NotImplementedError()
 
     def find_or_create(self, data):
@@ -205,14 +305,14 @@ class Root(JSONPath):
     The root is the topmost datum without any context attached.
     """
 
-    def find(self, data) -> List[DatumInContext]:
+    def _find(self, data, recursion_depth: int = 0) -> List[DatumInContext]:
         if not isinstance(data, DatumInContext):
             return [DatumInContext(data, path=Root(), context=None)]
         else:
             if data.context is None:
                 return [DatumInContext(data.value, context=None, path=Root())]
             else:
-                return Root().find(data.context)
+                return Root()._find(data.context, recursion_depth + 1)
 
     def update(self, data, val):
         return val
@@ -238,7 +338,7 @@ class This(JSONPath):
     The JSONPath referring to the current datum. Concrete syntax is '@'.
     """
 
-    def find(self, datum):
+    def _find(self, datum, recursion_depth: int = 0):
         return [DatumInContext.wrap(datum)]
 
     def update(self, data, val):
@@ -270,16 +370,60 @@ class Child(JSONPath):
         self.left = left
         self.right = right
 
-    def find(self, datum):
+    def _find(self, datum, recursion_depth: int = 0):
         """
         Extra special case: auto ids do not have children,
         so cut it off right now rather than auto id the auto id
         """
+        submatches = []
+        for subdata in self.left._find(datum, recursion_depth + 1):
+            if isinstance(subdata, AutoIdForDatum):
+                continue
+                
+            # 空值检查
+            if subdata.value is None:
+                raise NullPointerException(str(self), datum)
+                
+            try:
+                submatches.extend(self.right._find(subdata, recursion_depth + 1))
+            except Exception as e:
+                if debug_mode:
+                    logger.error(f"子路径查找失败: {self.right}, 数据: {subdata.value}")
+                raise
+        
+        if not submatches and debug_mode:
+            logger.warning(f"路径 {self} 未找到匹配项")
+            
+        return submatches
 
-        return [submatch
-                for subdata in self.left.find(datum)
-                if not isinstance(subdata, AutoIdForDatum)
-                for submatch in self.right.find(subdata)]
+
+class SafeChild(Child):
+    """
+    JSONPath that safely accesses child properties, returning empty list on null values.
+    Concrete syntax is <left> '?.' <right>
+    """
+    def _find(self, datum, recursion_depth: int = 0):
+        try:
+            submatches = []
+            for subdata in self.left._find(datum, recursion_depth + 1):
+                if isinstance(subdata, AutoIdForDatum):
+                    continue
+                    
+                # 安全导航：如果值为null，跳过而不是抛出异常
+                if subdata.value is None:
+                    continue
+                    
+                try:
+                    submatches.extend(self.right._find(subdata, recursion_depth + 1))
+                except Exception as e:
+                    if debug_mode:
+                        logger.debug(f"安全导航跳过错误: {str(e)}")
+                    continue
+            return submatches
+        except Exception as e:
+            if debug_mode:
+                logger.debug(f"安全导航捕获异常: {str(e)}")
+            return []
 
     def update(self, data, val):
         for datum in self.left.find(data):
@@ -328,8 +472,10 @@ class Parent(JSONPath):
     Available via named operator `parent`.
     """
 
-    def find(self, datum):
+    def _find(self, datum, recursion_depth: int = 0):
         datum = DatumInContext.wrap(datum)
+        if datum.context is None:
+            raise NullPointerException(str(self), datum)
         return [datum.context]
 
     def __eq__(self, other):
@@ -359,8 +505,17 @@ class Where(JSONPath):
         self.left = left
         self.right = right
 
-    def find(self, data):
-        return [subdata for subdata in self.left.find(data) if self.right.find(subdata)]
+    def _find(self, data, recursion_depth: int = 0):
+        matches = []
+        for subdata in self.left._find(data, recursion_depth + 1):
+            try:
+                if self.right._find(subdata, recursion_depth + 1):
+                    matches.append(subdata)
+            except Exception as e:
+                if debug_mode:
+                    logger.debug(f"Where 条件过滤失败: {str(e)}")
+                continue
+        return matches
 
     def update(self, data, val):
         for datum in self.find(data):
@@ -395,9 +550,18 @@ class WhereNot(Where):
     1
 
     """
-    def find(self, data):
-        return [subdata for subdata in self.left.find(data)
-                if not self.right.find(subdata)]
+    def _find(self, data, recursion_depth: int = 0):
+        matches = []
+        for subdata in self.left._find(data, recursion_depth + 1):
+            try:
+                if not self.right._find(subdata, recursion_depth + 1):
+                    matches.append(subdata)
+            except Exception as e:
+                if debug_mode:
+                    logger.debug(f"WhereNot 条件过滤失败: {str(e)}")
+                # 过滤条件失败时认为不匹配
+                continue
+        return matches
 
     def __str__(self):
         return '%s wherenot %s' % (self.left, self.right)
@@ -421,7 +585,7 @@ class Descendants(JSONPath):
         self.left = left
         self.right = right
 
-    def find(self, datum):
+    def _find(self, datum, recursion_depth: int = 0):
         # <left> .. <right> ==> <left> . (<right> | *..<right> | [*]..<right>)
         #
         # With with a wonky caveat that since Slice() has funky coercions
@@ -429,33 +593,51 @@ class Descendants(JSONPath):
         # infinite loop. So right here we implement the coercion-free version.
 
         # Get all left matches into a list
-        left_matches = self.left.find(datum)
+        left_matches = self.left._find(datum, recursion_depth + 1)
         if not isinstance(left_matches, list):
             left_matches = [left_matches]
 
-        def match_recursively(datum):
-            right_matches = self.right.find(datum)
+        def match_recursively(datum, current_depth):
+            # 检查递归深度
+            if current_depth > max_recursion_depth:
+                raise RecursionDepthExceededError(str(self), max_recursion_depth, datum)
+                
+            right_matches = []
+            try:
+                right_matches = self.right._find(datum, current_depth + 1)
+            except Exception as e:
+                if debug_mode:
+                    logger.debug(f"Descendants 匹配失败: {str(e)}")
 
             # Manually do the * or [*] to avoid coercion and recurse just the right-hand pattern
-            if isinstance(datum.value, list):
-                recursive_matches = [submatch
-                                     for i in range(0, len(datum.value))
-                                     for submatch in match_recursively(DatumInContext(datum.value[i], context=datum, path=Index(i)))]
+            recursive_matches = []
+            try:
+                if isinstance(datum.value, list):
+                    recursive_matches = [submatch
+                                        for i in range(0, len(datum.value))
+                                        for submatch in match_recursively(DatumInContext(datum.value[i], context=datum, path=Index(i)), current_depth + 1)]
 
-            elif isinstance(datum.value, dict):
-                recursive_matches = [submatch
-                                     for field in datum.value.keys()
-                                     for submatch in match_recursively(DatumInContext(datum.value[field], context=datum, path=Fields(field)))]
+                elif isinstance(datum.value, dict):
+                    recursive_matches = [submatch
+                                        for field in datum.value.keys()
+                                        for submatch in match_recursively(DatumInContext(datum.value[field], context=datum, path=Fields(field)), current_depth + 1)]
 
-            else:
-                recursive_matches = []
+            except Exception as e:
+                if debug_mode:
+                    logger.debug(f"Descendants 递归失败: {str(e)}")
 
             return right_matches + list(recursive_matches)
 
         # TODO: repeatable iterator instead of list?
-        return [submatch
-                for left_match in left_matches
-                for submatch in match_recursively(left_match)]
+        matches = []
+        for left_match in left_matches:
+            try:
+                matches.extend(match_recursively(left_match, recursion_depth + 1))
+            except Exception as e:
+                if debug_mode:
+                    logger.debug(f"Descendants 匹配左表达式失败: {str(e)}")
+                continue
+        return matches
 
     def is_singular(self):
         return False

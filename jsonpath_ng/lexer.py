@@ -46,14 +46,14 @@ class JsonPathLexer:
     #
     # Anyhow, it is pythonic to give some rope to hang oneself with :-)
 
-    literals = ['*', '.', '[', ']', '(', ')', '$', ',', ':', '|', '&', '~']
+    literals = ['*', '.', '?', '[', ']', '(', ')', '$', ',', ':', '|', '&', '~']
 
     reserved_words = {
         'where': 'WHERE',
         'wherenot': 'WHERENOT',
     }
 
-    tokens = ['DOUBLEDOT', 'NUMBER', 'ID', 'NAMED_OPERATOR'] + list(reserved_words.values())
+    tokens = ['DOUBLEDOT', 'SAFE_NAVIGATION', 'NUMBER', 'ID', 'NAMED_OPERATOR'] + list(reserved_words.values())
 
     states = [ ('singlequote', 'exclusive'),
                ('doublequote', 'exclusive'),
@@ -61,6 +61,7 @@ class JsonPathLexer:
 
     # Normal lexing, rather easy
     t_DOUBLEDOT = r'\.\.'
+    t_SAFE_NAVIGATION = r'\?\.'
     t_ignore = ' \t'
 
     def t_ID(self, t):

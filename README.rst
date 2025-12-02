@@ -95,6 +95,77 @@ Using the extended parser:
   >>> jsonpath_expr = parse('foo[*].baz')
 
 
+Enhanced Features
+-----------------
+
+Exception Handling
+^^^^^^^^^^^^^^^^^^
+
+This library provides a comprehensive exception handling system with detailed error messages:
+
+.. code:: python
+
+    >>> from jsonpath_ng import parse
+    >>> from jsonpath_ng.exceptions import NullPointerException
+    
+    # Will raise NullPointerException with detailed error message
+    >>> try:
+    ...     parse('foo.bar').find({'foo': None})
+    ... except NullPointerException as e:
+    ...     print(e)
+    尝试访问 null 的子节点 "bar"，路径: foo.bar
+
+
+Safe Navigation Operator
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+The safe navigation operator `?.` allows you to access nested properties without raising exceptions when encountering null values:
+
+.. code:: python
+
+    >>> # Will not raise exception when foo is None
+    >>> parse('foo?.bar').find({'foo': None})
+    []
+    
+    >>> # Works normally when the path exists
+    >>> parse('bar?.baz').find({'bar': {'baz': 42}})
+    [DatumInContext(value=42, path=Where(...), context=...)]
+
+    # Extended parser also supports safe navigation
+    >>> from jsonpath_ng.ext import parse
+    >>> parse('foo?.bar[?@ > 5]').find({'foo': None})
+    []
+
+
+Debugging and Performance Monitoring
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+You can enable debug mode to get detailed parsing logs and performance statistics:
+
+.. code:: python
+
+    >>> from jsonpath_ng import set_debug_mode, get_performance_summary
+    
+    >>> set_debug_mode(True)  # Enable debug logging
+    >>> result = parse('foo[*].baz').find({'foo': [{'baz': 1}, {'baz': 2}]})
+    
+    >>> # Get performance statistics
+    >>> stats = get_performance_summary()
+    >>> print(stats['find'])
+    {'count': 1, 'average_time': 0.0001, 'average_memory': 10240, ...}
+
+
+Security Features
+^^^^^^^^^^^^^^^^^
+
+Prevent recursive overflow with configurable recursion depth limit:
+
+.. code:: python
+
+    >>> from jsonpath_ng import set_max_recursion_depth
+    >>> set_max_recursion_depth(50)  # Limit recursion depth to 50 levels
+
+
 JSONPath Syntax
 ---------------
 

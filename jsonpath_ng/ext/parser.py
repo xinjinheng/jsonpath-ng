@@ -13,7 +13,7 @@
 
 from .. import lexer
 from .. import parser
-from .. import Fields, This, Child
+from .. import Fields, This, Child, SafeChild
 
 from . import arithmetic as _arithmetic
 from . import filter as _filter
@@ -26,9 +26,16 @@ class ExtendedJsonPathLexer(lexer.JsonPathLexer):
     literals = lexer.JsonPathLexer.literals + ['?', '@', '+', '*', '/', '-']
     tokens = (['BOOL'] +
               parser.JsonPathLexer.tokens +
-              ['FILTER_OP', 'SORT_DIRECTION', 'FLOAT'])
+              ['FILTER_OP', 'SORT_DIRECTION', 'FLOAT', 'SPLIT_OP', 'SUB_OP'])
+
+    def t_SAFE_NAVIGATION(self, t):
+        r'\?\.'
+        return t
 
     t_FILTER_OP = r'=~|==?|<=|>=|!=|<|>'
+    t_SPLIT_OP = r'split\([^)]*\)'
+    t_SUB_OP = r'sub\([^)]*\)'
+    t_STR_OP = r'str\([^)]*\)'
 
     def t_BOOL(self, t):
         r'true|false'
@@ -57,6 +64,9 @@ class ExtendedJsonPathParser(parser.JsonPathParser):
     """Custom LALR-parser for JsonPath"""
 
     tokens = ExtendedJsonPathLexer.tokens
+    precedence = parser.JsonPathParser.precedence + [
+        ('left', 'SAFE_NAVIGATION'),
+    ]
 
     def __init__(self, debug=False, lexer_class=None):
         lexer_class = lexer_class or ExtendedJsonPathLexer
@@ -98,14 +108,45 @@ class ExtendedJsonPathParser(parser.JsonPathParser):
             p[0] = _iterable.Keys()
         elif p[1] == 'path':
             p[0] = _iterable.Path()
+
+    def p_jsonpath_binop(self, p):
+        '''jsonpath : jsonpath '.' jsonpath
+                    | jsonpath '[' jsonpath ']'
+                    | jsonpath SAFE_NAVIGATION jsonpath
+        '''
+        if p[2] == '.':
+            p[0] = Child(p[1], p[3])
+        elif p[2] == '[':
+            p[0] = Child(p[1], p[3])
+        elif p[2] == '?.':
+            p[0] = SafeChild(p[1], p[3])
+
+    def p_jsonpath_sorted(self, p):
+        "jsonpath : 'sorted'"
+        p[0] = _iterable.SortedThis()
+
+    def p_jsonpath_split(self, p):
+        "jsonpath : SPLIT_OP"
+        p[0] = _string.Split(p[1])
+
+    def p_jsonpath_sub(self, p):
+        "jsonpath : SUB_OP"
+        p[0] = _string.Sub(p[1])
+
+    def p_jsonpath_str(self, p):
+        "jsonpath : STR_OP"
+        p[0] = _string.Str(p[1])
+
+    def p_jsonpath_named_operator(self, p):
+        "jsonpath : NAMED_OPERATOR"
+        if p[1] == 'len':
+            p[0] = _iterable.Len()
+        elif p[1] == 'keys':
+            p[0] = _iterable.Keys()
+        elif p[1] == 'path':
+            p[0] = _iterable.Path()
         elif p[1] == 'sorted':
             p[0] = _iterable.SortedThis()
-        elif p[1].startswith("split("):
-            p[0] = _string.Split(p[1])
-        elif p[1].startswith("sub("):
-            p[0] = _string.Sub(p[1])
-        elif p[1].startswith("str("):
-            p[0] = _string.Str(p[1])
         else:
             super(ExtendedJsonPathParser, self).p_jsonpath_named_operator(p)
 
