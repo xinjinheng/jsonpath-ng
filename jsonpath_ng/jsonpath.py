@@ -3,6 +3,15 @@ from typing import List, Optional
 import logging
 from itertools import *  # noqa
 from jsonpath_ng.lexer import JsonPathLexer
+from jsonpath_ng.exceptions import (
+    NullPointerException,
+    TypeMismatchError,
+    IndexOutOfBoundsError,
+    InvalidParameterError,
+    safe_navigate
+)
+from jsonpath_ng.debug import debug_decorator, global_debug_controller
+
 
 # Get logger name
 logger = logging.getLogger(__name__)
@@ -22,6 +31,8 @@ class JSONPath:
     JSONPath semantics.
     """
 
+    @debug_decorator
+    @safe_navigate
     def find(self, data) -> List[DatumInContext]:
         """
         All `JSONPath` types support `find()`, which returns an iterable of `DatumInContext`s.
@@ -33,6 +44,8 @@ class JSONPath:
     def find_or_create(self, data):
         return self.find(data)
 
+    @debug_decorator
+    @safe_navigate
     def update(self, data, val):
         """
         Returns `data` with the specified path replaced by `val`. Only updates
@@ -44,6 +57,8 @@ class JSONPath:
     def update_or_create(self, data, val):
         return self.update(data, val)
 
+    @debug_decorator
+    @safe_navigate
     def filter(self, fn, data):
         """
         Returns `data` with the specified path filtering nodes according
@@ -267,6 +282,18 @@ class Child(JSONPath):
     """
 
     def __init__(self, left, right):
+        # 参数验证：确保left和right都是JSONPath实例
+        if not isinstance(left, JSONPath):
+            raise InvalidParameterError(
+                "left参数必须是JSONPath实例",
+                context=f"left类型: {type(left).__name__}"
+            )
+        if not isinstance(right, JSONPath):
+            raise InvalidParameterError(
+                "right参数必须是JSONPath实例",
+                context=f"right类型: {type(right).__name__}"
+            )
+        
         self.left = left
         self.right = right
 
@@ -276,14 +303,54 @@ class Child(JSONPath):
         so cut it off right now rather than auto id the auto id
         """
 
-        return [submatch
-                for subdata in self.left.find(datum)
-                if not isinstance(subdata, AutoIdForDatum)
-                for submatch in self.right.find(subdata)]
+        results = []
+        try:
+            for subdata in self.left.find(datum):
+                if not isinstance(subdata, AutoIdForDatum):
+                    # 检查 subdata.value 是否为 None
+                    if subdata.value is None:
+                        # 这里可以选择抛出异常或跳过，根据需求
+                        # 抛出 NullPointerException 示例：
+                        # raise NullPointerException(
+                        #     f"尝试访问 None 的子节点，路径: {subdata.full_path}",
+                        #     path=str(subdata.full_path),
+                        #     json_data=subdata.value
+                        # )
+                        # 暂时选择跳过，后续可以根据需要添加异常安全导航
+                        continue
+                    
+                    for submatch in self.right.find(subdata):
+                        results.append(submatch)
+        except (TypeError, AttributeError) as e:
+            # 捕获类型错误，转换为 TypeMismatchError
+            raise TypeMismatchError(
+                f"类型不匹配错误: {str(e)}",
+                path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                json_data=datum.value if hasattr(datum, 'value') else datum
+            ) from e
+        
+        return results
 
     def update(self, data, val):
-        for datum in self.left.find(data):
-            self.right.update(datum.value, val)
+        try:
+            for datum in self.left.find(data):
+                # 检查 datum.value 是否为 None
+                if datum.value is None:
+                    raise NullPointerException(
+                        f"尝试更新 None 的子节点，路径: {datum.full_path}",
+                        path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                        json_data=datum.value
+                    )
+                
+                self.right.update(datum.value, val)
+        except (TypeError, AttributeError) as e:
+            # 捕获类型错误，转换为 TypeMismatchError
+            raise TypeMismatchError(
+                f"更新操作类型不匹配错误: {str(e)}",
+                path=str(data.full_path) if hasattr(data, 'full_path') else '未知路径',
+                json_data=data.value if hasattr(data, 'value') else data
+            ) from e
+        
         return data
 
     def find_or_create(self, datum):
@@ -304,8 +371,21 @@ class Child(JSONPath):
         return _clean_list_keys(data)
 
     def filter(self, fn, data):
-        for datum in self.left.find(data):
-            self.right.filter(fn, datum.value)
+        try:
+            for datum in self.left.find(data):
+                # 检查 datum.value 是否为 None
+                if datum.value is None:
+                    continue  # 跳过 None 值的节点
+                
+                self.right.filter(fn, datum.value)
+        except (TypeError, AttributeError) as e:
+            # 捕获类型错误，转换为 TypeMismatchError
+            raise TypeMismatchError(
+                f"过滤操作类型不匹配错误: {str(e)}",
+                path=str(data.full_path) if hasattr(data, 'full_path') else '未知路径',
+                json_data=data.value if hasattr(data, 'value') else data
+            ) from e
+        
         return data
 
     def __eq__(self, other):
@@ -591,6 +671,14 @@ class Fields(JSONPath):
     """
 
     def __init__(self, *fields):
+        # 参数验证：确保所有字段都是字符串类型
+        for field in fields:
+            if not isinstance(field, str):
+                raise InvalidParameterError(
+                    "Fields参数必须是字符串类型",
+                    context=f"字段 '{field}' 类型: {type(field).__name__}"
+                )
+        
         self.fields = fields
 
     @staticmethod
@@ -598,6 +686,22 @@ class Fields(JSONPath):
         if field == auto_id_field:
             return AutoIdForDatum(datum)
         try:
+            # 检查 datum.value 是否为 None
+            if datum.value is None:
+                raise NullPointerException(
+                    f"尝试访问 None 的字段 '{field}'",
+                    path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                    json_data=datum.value
+                )
+            
+            # 检查 datum.value 是否为字典类型
+            if not isinstance(datum.value, dict):
+                raise TypeMismatchError(
+                    f"尝试访问非字典类型的字段 '{field}'，类型: {type(datum.value).__name__}",
+                    path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                    json_data=datum.value
+                )
+            
             field_value = datum.value.get(field, NOT_SET)
             if field_value is NOT_SET:
                 if create:
@@ -605,18 +709,44 @@ class Fields(JSONPath):
                 else:
                     return None
             return DatumInContext(field_value, path=Fields(field), context=datum)
-        except (TypeError, AttributeError):
-            return None
+        except (TypeError, AttributeError) as e:
+            # 捕获未处理的类型错误，转换为 TypeMismatchError
+            raise TypeMismatchError(
+                f"访问字段 '{field}' 时发生类型错误: {str(e)}",
+                path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                json_data=datum.value
+            ) from e
 
     def reified_fields(self, datum):
         if '*' not in self.fields:
             return self.fields
         else:
             try:
+                # 检查 datum.value 是否为 None
+                if datum.value is None:
+                    raise NullPointerException(
+                        "尝试获取 None 的所有字段",
+                        path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                        json_data=datum.value
+                    )
+                
+                # 检查 datum.value 是否为字典类型
+                if not isinstance(datum.value, dict):
+                    raise TypeMismatchError(
+                        f"尝试获取非字典类型的所有字段，类型: {type(datum.value).__name__}",
+                        path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                        json_data=datum.value
+                    )
+                
                 fields = tuple(datum.value.keys())
                 return fields if auto_id_field is None else fields + (auto_id_field,)
-            except AttributeError:
-                return ()
+            except AttributeError as e:
+                # 捕获属性错误，转换为 TypeMismatchError
+                raise TypeMismatchError(
+                    f"获取所有字段时发生错误: {str(e)}",
+                    path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                    json_data=datum.value if hasattr(datum, 'value') else datum
+                ) from e
 
     def find(self, datum):
         return self._find_base(datum, create=False)
@@ -686,6 +816,14 @@ class Index(JSONPath):
     """
 
     def __init__(self, *indices):
+        # 参数验证：确保所有索引都是整数类型
+        for idx in indices:
+            if not isinstance(idx, int):
+                raise InvalidParameterError(
+                    "Index参数必须是整数类型",
+                    context=f"索引 '{idx}' 类型: {type(idx).__name__}"
+                )
+        
         self.indices = indices
 
     def find(self, datum):
@@ -696,15 +834,40 @@ class Index(JSONPath):
 
     def _find_base(self, datum, create):
         datum = DatumInContext.wrap(datum)
+        
+        # 检查 datum.value 是否为 None
+        if datum.value is None:
+            raise NullPointerException(
+                f"尝试访问 None 的索引 {self.indices}",
+                path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                json_data=datum.value
+            )
+        
+        # 检查 datum.value 是否为列表类型
+        if not isinstance(datum.value, (list, tuple)):
+            raise TypeMismatchError(
+                f"尝试访问非列表类型的索引 {self.indices}，类型: {type(datum.value).__name__}",
+                path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                json_data=datum.value
+            )
+        
         if create:
             if datum.value == {}:
                 datum.value = _create_list_key(datum.value)
             self._pad_value(datum.value)
+        
         rv = []
         for index in self.indices:
-            # invalid indices do not crash, return [] instead
-            if datum.value and len(datum.value) > index:
-                rv += [DatumInContext(datum.value[index], path=Index(index), context=datum)]
+            # 检查索引是否越界
+            if index >= len(datum.value):
+                raise IndexOutOfBoundsError(
+                    f"索引 {index} 越界，数组长度为 {len(datum.value)}",
+                    path=str(datum.full_path) if hasattr(datum, 'full_path') else '未知路径',
+                    json_data=datum.value
+                )
+            
+            rv += [DatumInContext(datum.value[index], path=Index(index), context=datum)]
+        
         return rv
 
     def update(self, data, val):
@@ -714,30 +877,90 @@ class Index(JSONPath):
         return self._update_base(data, val, create=True)
 
     def _update_base(self, data, val, create):
+        # 检查 data 是否为 None
+        if data is None:
+            raise NullPointerException(
+                f"尝试更新 None 的索引 {self.indices}",
+                json_data=data
+            )
+        
+        # 检查 data 是否为列表类型
+        if not isinstance(data, (list, tuple)):
+            raise TypeMismatchError(
+                f"尝试更新非列表类型的索引 {self.indices}，类型: {type(data).__name__}",
+                json_data=data
+            )
+        
         if create:
             if data == {}:
                 data = _create_list_key(data)
             self._pad_value(data)
+        
         if hasattr(val, '__call__'):
             for index in self.indices:
+                # 检查索引是否越界
+                if index >= len(data):
+                    raise IndexOutOfBoundsError(
+                        f"更新时索引 {index} 越界，数组长度为 {len(data)}",
+                        json_data=data
+                    )
+                
                 val.__call__(data[index], data, index)
         else:
             for index in self.indices:
-                if len(data) > index:
-                    try:
-                        if isinstance(val, list):
-                            # allows somelist[5,1,2] = [some_value, another_value, third_value]
-                            data[index] = val.pop(0)
-                        else:
-                            data[index] = val
-                    except Exception as e:
-                        raise e
+                # 检查索引是否越界
+                if index >= len(data):
+                    raise IndexOutOfBoundsError(
+                        f"更新时索引 {index} 越界，数组长度为 {len(data)}",
+                        json_data=data
+                    )
+                
+                try:
+                    if isinstance(val, list):
+                        # allows somelist[5,1,2] = [some_value, another_value, third_value]
+                        data[index] = val.pop(0)
+                    else:
+                        data[index] = val
+                except Exception as e:
+                    raise OperationFailedError(
+                        f"更新索引 {index} 时失败: {str(e)}",
+                        json_data=data
+                    ) from e
+        
         return data
 
     def filter(self, fn, data):
+        # 检查 data 是否为 None
+        if data is None:
+            raise NullPointerException(
+                f"尝试过滤 None 的索引 {self.indices}",
+                json_data=data
+            )
+        
+        # 检查 data 是否为列表类型
+        if not isinstance(data, (list, tuple)):
+            raise TypeMismatchError(
+                f"尝试过滤非列表类型的索引 {self.indices}，类型: {type(data).__name__}",
+                json_data=data
+            )
+        
         for index in self.indices:
-            if fn(data[index]):
-                data.pop(index)  # relies on mutation :(
+            # 检查索引是否越界
+            if index >= len(data):
+                raise IndexOutOfBoundsError(
+                    f"过滤时索引 {index} 越界，数组长度为 {len(data)}",
+                    json_data=data
+                )
+            
+            try:
+                if fn(data[index]):
+                    data.pop(index)  # relies on mutation :(
+            except Exception as e:
+                raise OperationFailedError(
+                    f"过滤索引 {index} 时失败: {str(e)}",
+                    json_data=data
+                ) from e
+        
         return data
 
     def __eq__(self, other):
